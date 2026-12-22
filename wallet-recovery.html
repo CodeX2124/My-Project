@@ -1,0 +1,311 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wallet Recovery</title>
+<!--
+  Offline encrypt / decrypt for Wallets-page keys. No network, no libraries:
+  open this file straight from disk (file://) in Chrome, Firefox or Edge.
+
+  Format (same as apps/server/src/walletVault.ts):
+    encrypted signer (Backup button): pss1.<base64 of {"v":1,"iter","salt","iv","tag","ct"}>
+    stored in data/wallets.json:      v2:p<iterations>:<salt hex>:<iv hex>:<ciphertext+tag hex>
+    key = PBKDF2-SHA256(password, salt, iterations, 32 bytes) → AES-256-GCM
+-->
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --text: #14171c; --muted: #5b6573;
+    --line: #dde1e7; --input: #ffffff; --accent: #4d7c0f; --accent-text: #ffffff;
+    --bad: #b42318; --good: #2f6f0f; --mono-bg: #f0f2f5;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #0b0d11; --panel: #14171d; --text: #e6e9ee; --muted: #8b95a3;
+      --line: #262b33; --input: #1b1f26; --accent: #a3e635; --accent-text: #10140a;
+      --bad: #fda29b; --good: #bef264; --mono-bg: #0f1216;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #0b0d11; --panel: #14171d; --text: #e6e9ee; --muted: #8b95a3;
+    --line: #262b33; --input: #1b1f26; --accent: #a3e635; --accent-text: #10140a;
+    --bad: #fda29b; --good: #bef264; --mono-bg: #0f1216;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 760px; margin: 0 auto; padding: 24px 16px 48px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .sub { color: var(--muted); margin: 0 0 20px; }
+  .tabs { display: flex; gap: 6px; margin-bottom: 12px; }
+  .tabs button { flex: 1; }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px; }
+  label { display: block; font-size: 12px; color: var(--muted); margin: 12px 0 4px; }
+  input, textarea { width: 100%; background: var(--input); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 9px 10px; font: inherit; }
+  textarea { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; resize: vertical; }
+  button { background: transparent; color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 9px 14px; font: inherit; cursor: pointer; }
+  button.primary, .tabs button.on { background: var(--accent); color: var(--accent-text); border-color: var(--accent); font-weight: 600; }
+  button:disabled { opacity: .5; cursor: default; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 14px; }
+  .msg { margin-top: 12px; font-size: 13px; }
+  .bad { color: var(--bad); }
+  .good { color: var(--good); }
+  .card { border: 1px solid var(--line); border-radius: 10px; padding: 12px; margin-top: 12px; }
+  .card b { display: block; margin-bottom: 4px; }
+  .kv { font-size: 12px; color: var(--muted); word-break: break-all; }
+  .secret { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; background: var(--mono-bg); border-radius: 6px; padding: 8px; margin-top: 8px; word-break: break-all; }
+  .note { color: var(--muted); font-size: 12px; margin-top: 16px; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Wallet recovery</h1>
+  <p class="sub">Decrypts or encrypts Wallets-page keys with your encryption password, all inside this browser. Nothing is sent anywhere.</p>
+
+  <div class="tabs">
+    <button type="button" id="tab-dec" class="on">Decrypt</button>
+    <button type="button" id="tab-enc">Encrypt</button>
+  </div>
+
+  <section id="dec">
+    <label for="dec-in">Encrypted signer (pss1.…), v2:… string, or the whole data/wallets.json</label>
+    <textarea id="dec-in" rows="6" spellcheck="false"></textarea>
+    <label for="dec-pw">Encryption password</label>
+    <input id="dec-pw" type="password" autocomplete="off">
+    <div class="row"><button type="button" class="primary" id="dec-go">Decrypt</button></div>
+    <div id="dec-msg" class="msg"></div>
+    <div id="dec-out"></div>
+  </section>
+
+  <section id="enc" hidden>
+    <label for="enc-pk">Private key (0x + 64 hex)</label>
+    <input id="enc-pk" type="password" autocomplete="off" spellcheck="false">
+    <label for="enc-pw">Encryption password (12+ characters, or random words)</label>
+    <input id="enc-pw" type="password" autocomplete="off">
+    <label for="enc-pw2">Confirm encryption password</label>
+    <input id="enc-pw2" type="password" autocomplete="off">
+    <div class="row"><button type="button" class="primary" id="enc-go">Encrypt</button></div>
+    <div id="enc-msg" class="msg"></div>
+    <div id="enc-out" hidden>
+      <label>Encrypted signer — paste into Import on the Wallets page, or keep it; useless without the password</label>
+      <textarea id="enc-res" rows="5" readonly spellcheck="false"></textarea>
+      <div class="row"><button type="button" id="enc-copy">Copy</button></div>
+    </div>
+  </section>
+
+  <p class="note">
+    The funds are in the <b>deposit wallet</b>, not the signer address the key shows in MetaMask.
+    Close this tab when done; the decrypted key is never saved.
+  </p>
+</main>
+
+<script>
+const ITERATIONS = 600000;
+const $ = (id) => document.getElementById(id);
+const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+const unhex = (s) => {
+  if (!/^([0-9a-fA-F]{2})*$/.test(s)) throw new Error("bad hex");
+  return new Uint8Array(s.match(/../g)?.map((h) => parseInt(h, 16)) ?? []);
+};
+
+async function deriveKey(password, salt, iterations) {
+  const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey(
+    { name: "PBKDF2", hash: "SHA-256", salt, iterations },
+    base,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"],
+  );
+}
+
+/** pss1.<base64 JSON> ⇄ v2:… — the same ciphertext, two spellings. */
+function tokenToEnc(token) {
+  const j = JSON.parse(atob(token.trim().slice(5)));
+  if (j.v !== 1 || !(j.iter > 0)) throw new Error("Not a valid encrypted signer");
+  return `v2:p${j.iter}:${j.salt}:${j.iv}:${j.ct}${j.tag}`;
+}
+function encToToken(enc) {
+  const [, iter, salt, iv, ctTag] = enc.split(":");
+  const json = JSON.stringify({ v: 1, iter: Number(iter.slice(1)), salt, iv, tag: ctTag.slice(-32), ct: ctTag.slice(0, -32) });
+  return "pss1." + btoa(json);
+}
+
+/** Same rules as the Wallets page (apps/web/src/lib/passwordStrength.ts). */
+function passwordProblem(p) {
+  const lower = p.toLowerCase();
+  const common = ["password", "passw0rd", "qwerty", "123456", "111111", "abc123", "letmein", "welcome", "admin",
+    "iloveyou", "monkey", "dragon", "polymarket", "polyscope", "wallet", "bitcoin", "crypto", "trading"];
+  if (p.length < 12) return "at least 12 characters";
+  if (common.some((w) => lower.includes(w))) return "no common words like “password” or “wallet”";
+  if (new Set(p).size < 6) return "fewer repeated characters";
+  if (/(0123|1234|2345|3456|4567|5678|6789|9876|8765|7654|6543|5432|4321|abcd|qwer|asdf|zxcv)/.test(lower)) return "no sequences like 1234 or qwer";
+  let pool = 0;
+  if (/[a-z]/.test(p)) pool += 26;
+  if (/[A-Z]/.test(p)) pool += 26;
+  if (/[0-9]/.test(p)) pool += 10;
+  if (/[^a-zA-Z0-9]/.test(p)) pool += 33;
+  if (p.length * Math.log2(pool) < 60) return "less predictable — add digits/symbols or make it longer";
+  return "";
+}
+
+async function seal(privateKey, password) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const key = await deriveKey(password, salt, ITERATIONS);
+  const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, new TextEncoder().encode(privateKey));
+  return `v2:p${ITERATIONS}:${hex(salt)}:${hex(iv)}:${hex(ct)}`;
+}
+
+async function open(enc, password) {
+  const [v, iter, salt, iv, ct] = String(enc).trim().split(":");
+  const iterations = Number(iter?.slice(1));
+  if (v !== "v2" || !(iterations > 0) || !salt || !iv || !ct) throw new Error("Not a v2 encrypted key");
+  const key = await deriveKey(password, unhex(salt), iterations);
+  try {
+    const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: unhex(iv) }, key, unhex(ct));
+    return new TextDecoder().decode(pt);
+  } catch {
+    throw new Error("Wrong password");
+  }
+}
+
+/** Wallets found in what was pasted: a backup, a bare v2 string, or wallets.json. */
+function parseInput(raw) {
+  const s = raw.trim();
+  if (s.startsWith("pss1.")) return [{ label: "Wallet", enc: tokenToEnc(s) }];
+  if (s.startsWith("v2:")) return [{ label: "Wallet", enc: s }];
+  const j = JSON.parse(s);
+  if (Array.isArray(j.wallets)) {
+    return j.wallets.map((w) => ({ label: w.label + (w.removedAt ? " (removed)" : ""), signer: w.eoa, depositWallet: w.depositWallet, enc: w.enc }));
+  }
+  if (j.encrypted) return [{ label: j.label || "Wallet", depositWallet: j.depositWallet, enc: tokenToEnc(j.encrypted) }];
+  if (j.enc) return [{ label: j.label || "Wallet", signer: j.signer, depositWallet: j.depositWallet, enc: j.enc }];
+  throw new Error("No wallet found in that text");
+}
+
+function card(w, body) {
+  const el = document.createElement("div");
+  el.className = "card";
+  const b = document.createElement("b");
+  b.textContent = w.label;
+  el.append(b);
+  for (const [k, v] of [["Deposit wallet (funds)", w.depositWallet], ["Signer", w.signer]]) {
+    if (!v) continue;
+    const d = document.createElement("div");
+    d.className = "kv";
+    d.textContent = `${k}: ${v}`;
+    el.append(d);
+  }
+  el.append(body);
+  return el;
+}
+
+function secretBox(pk) {
+  const wrap = document.createElement("div");
+  const box = document.createElement("div");
+  box.className = "secret";
+  box.textContent = "•".repeat(20);
+  const row = document.createElement("div");
+  row.className = "row";
+  const show = document.createElement("button");
+  show.type = "button";
+  show.textContent = "Show private key";
+  show.onclick = () => {
+    const hidden = box.textContent.startsWith("•");
+    box.textContent = hidden ? pk : "•".repeat(20);
+    show.textContent = hidden ? "Hide" : "Show private key";
+  };
+  const copy = document.createElement("button");
+  copy.type = "button";
+  copy.textContent = "Copy private key";
+  copy.onclick = async () => {
+    await navigator.clipboard.writeText(pk);
+    copy.textContent = "Copied";
+    setTimeout(() => (copy.textContent = "Copy private key"), 1500);
+  };
+  row.append(show, copy);
+  wrap.append(box, row);
+  return wrap;
+}
+
+function setMsg(el, text, cls) {
+  el.textContent = text;
+  el.className = `msg ${cls || ""}`;
+}
+
+$("dec-go").onclick = async () => {
+  const msg = $("dec-msg");
+  const out = $("dec-out");
+  out.replaceChildren();
+  let wallets;
+  try {
+    wallets = parseInput($("dec-in").value);
+  } catch (e) {
+    return setMsg(msg, e.message === "No wallet found in that text" ? e.message : "Could not read that — paste the encrypted signer (pss1.…)", "bad");
+  }
+  const pw = $("dec-pw").value;
+  if (!pw) return setMsg(msg, "Enter the encryption password", "bad");
+  $("dec-go").disabled = true;
+  setMsg(msg, "Decrypting…");
+  let ok = 0;
+  for (const w of wallets) {
+    const note = document.createElement("div");
+    if (!String(w.enc).startsWith("v2:")) {
+      note.className = "msg";
+      note.textContent = "Server-key wallet (v1) — set an encryption password for it on the Wallets page first.";
+      out.append(card(w, note));
+      continue;
+    }
+    try {
+      out.append(card(w, secretBox(await open(w.enc, pw))));
+      ok++;
+    } catch (e) {
+      note.className = "msg bad";
+      note.textContent = e.message;
+      out.append(card(w, note));
+    }
+  }
+  $("dec-go").disabled = false;
+  setMsg(msg, `${ok} of ${wallets.length} decrypted`, ok ? "good" : "bad");
+};
+
+$("enc-go").onclick = async () => {
+  const msg = $("enc-msg");
+  let pk = $("enc-pk").value.trim();
+  if (pk && !pk.startsWith("0x")) pk = `0x${pk}`;
+  const pw = $("enc-pw").value;
+  if (!/^0x[0-9a-fA-F]{64}$/.test(pk)) return setMsg(msg, "Private key must be 0x + 64 hex characters", "bad");
+  const weak = passwordProblem(pw);
+  if (weak) return setMsg(msg, `Password too weak: ${weak}`, "bad");
+  if (pw !== $("enc-pw2").value) return setMsg(msg, "Passwords differ", "bad");
+  $("enc-go").disabled = true;
+  setMsg(msg, "Encrypting…");
+  const enc = await seal(pk, pw);
+  // Check it opens again before handing it over.
+  const back = await open(enc, pw);
+  $("enc-go").disabled = false;
+  if (back !== pk) return setMsg(msg, "Self-check failed — do not use this output", "bad");
+  $("enc-res").value = encToToken(enc);
+  $("enc-out").hidden = false;
+  $("enc-pk").value = "";
+  setMsg(msg, "Encrypted and checked", "good");
+};
+
+$("enc-copy").onclick = () => navigator.clipboard.writeText($("enc-res").value);
+
+for (const [tab, show, hide, other] of [["tab-dec", "dec", "enc", "tab-enc"], ["tab-enc", "enc", "dec", "tab-dec"]]) {
+  $(tab).onclick = () => {
+    $(show).hidden = false;
+    $(hide).hidden = true;
+    $(tab).classList.add("on");
+    $(other).classList.remove("on");
+  };
+}
+
+if (!window.crypto?.subtle) {
+  setMsg($("dec-msg"), "This browser blocks WebCrypto here. Open the file in Chrome, Firefox or Edge from disk (file://) or over https.", "bad");
+}
+</script>
+</body>
+</html>
